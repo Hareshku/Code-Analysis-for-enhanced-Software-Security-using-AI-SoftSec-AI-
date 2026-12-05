@@ -1,54 +1,77 @@
 import ast
 import re
 
-# ─────────────────────────────────────────
-# DANGEROUS PATTERNS TO LOOK FOR
-# ─────────────────────────────────────────
+DANGEROUS_FUNCTIONS = {
+    "eval", "exec", "compile", "__import__", "os.system",
+    "subprocess.call", "subprocess.run", "subprocess.Popen",
+}
+DANGEROUS_IMPORTS = {"subprocess", "pickle", "shelve", "ctypes", "socket", "pty"}
+NETWORK_CALLS = {
+    "requests.get", "requests.post", "requests.put", "requests.patch",
+    "requests.delete", "urllib.request.urlopen", "socket.connect",
+}
+FILE_OPERATIONS = {"open", "os.remove", "os.unlink", "shutil.rmtree", "os.rmdir"}
 
-DANGEROUS_FUNCTIONS = [
-    "eval", "exec", "compile",
-    "os.system", "subprocess.call", "subprocess.run",
-    "subprocess.Popen", "__import__"
-]
+SECRET_NAME = re.compile(r"password|passwd|api_?key|secret|token|private_key", re.I)
+NOT_SECRET_SUFFIX = re.compile(r"_(url|uri|path|file|name|field)$", re.I)
 
-DANGEROUS_IMPORTS = [
-    "subprocess", "pickle", "shelve",
-    "ctypes", "socket", "pty"
-]
+# Whole words only, so "push", "rsync" and "script.sh" do not match "sh" or "nc"
+COMMAND_PATTERNS = {
+    name: re.compile(rf"(?<![\w.-]){name}(?![\w.-])", re.I)
+    for name in ["curl", "wget", "bash", "sh", "nc", "netcat", "base64", "eval"]
+}
+COMMAND_PATTERNS["python -c"] = re.compile(r"\bpython3? -c\b")
+COMMAND_PATTERNS["chmod +x"] = re.compile(r"\bchmod \+x\b")
 
-SECRET_PATTERNS = [
-    r'password\s*=\s*["\'].*["\']',
-    r'api_key\s*=\s*["\'].*["\']',
-    r'secret\s*=\s*["\'].*["\']',
-    r'token\s*=\s*["\'].*["\']',
-    r'AWS_SECRET',
-    r'private_key',
-]
-
-DANGEROUS_PIPELINE_COMMANDS = [
-    "curl", "wget", "bash", "sh",
-    "nc", "netcat", "python -c",
-    "base64", "chmod +x", "eval"
-]
-
+SENSITIVE_VAR = r"\$\{?\{?\s*[\w.]*(KEY|SECRET|PASSWORD|TOKEN)"
 CREDENTIAL_LEAK_PATTERNS = [
-    r'echo\s+\$.*KEY',
-    r'echo\s+\$.*SECRET',
-    r'echo\s+\$.*PASSWORD',
-    r'echo\s+\$.*TOKEN',
-    r'curl.*--data.*\$',
-    r'wget.*--post-data',
+    rf"\b(echo|printf)\b.*{SENSITIVE_VAR}",
+    rf"\bcurl\b.*\s(--data[\w-]*|-d|-F|--form)[\s=].*{SENSITIVE_VAR}",
+    r"\bwget\b.*--post-(data|file)",
 ]
+EXTERNAL_EXEC = re.compile(
+    r"\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(bash|sh)\b|\b(bash|sh)\s+<\(\s*(curl|wget)\b")
 
 
-# ─────────────────────────────────────────
-# PYTHON CODE FEATURE EXTRACTOR
-# ─────────────────────────────────────────
+def _dotted_name(node, aliases):
+    """Full call name, following aliases such as `from os import system`."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(aliases.get(node.id, node.id))
+    return ".".join(reversed(parts))
+
+
+def _target_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Subscript):
+        node = node.slice
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return ""
+
+
+def _secret_pairs(node):
+    """(name, value) pairs from assignments, keyword arguments and dict entries."""
+    if isinstance(node, ast.Assign):
+        return [(_target_name(t), node.value) for t in node.targets]
+    if isinstance(node, ast.AnnAssign):
+        return [(_target_name(node.target), node.value)]
+    if isinstance(node, ast.keyword):
+        return [(node.arg or "", node.value)]
+    if isinstance(node, ast.Dict):
+        return [(_target_name(k), v) for k, v in zip(node.keys, node.values)]
+    return []
+
 
 def extract_python_features(parse_result):
-    """
-    Takes a parsed Python file result and extracts security features.
-    """
+    source = parse_result["source"]
+    nodes = list(ast.walk(parse_result["ast_tree"]))
     features = {
         "filepath": parse_result["filepath"],
         "file_type": "python",
@@ -58,135 +81,87 @@ def extract_python_features(parse_result):
         "network_calls": [],
         "file_operations": [],
         "total_functions": 0,
-        "total_lines": 0,
+        "total_lines": len(source.splitlines()),
     }
 
-    source = parse_result["source"]
-    tree = parse_result["ast_tree"]
-
-    # Count total lines
-    features["total_lines"] = len(source.splitlines())
-
-    # Walk through AST nodes
-    for node in ast.walk(tree):
-
-        # Count function definitions
-        if isinstance(node, ast.FunctionDef):
-            features["total_functions"] += 1
-
-        # Detect dangerous function calls
-        if isinstance(node, ast.Call):
-            func_name = ""
-
-            if isinstance(node.func, ast.Name):
-                func_name = node.func.id
-
-            elif isinstance(node.func, ast.Attribute):
-                if isinstance(node.func.value, ast.Name):
-                    func_name = f"{node.func.value.id}.{node.func.attr}"
-                else:
-                    func_name = node.func.attr
-
-            if func_name in DANGEROUS_FUNCTIONS:
-                features["dangerous_functions"].append(func_name)
-
-            # Detect network calls
-            if func_name in ["requests.get", "requests.post",
-                              "urllib.request.urlopen", "socket.connect"]:
-                features["network_calls"].append(func_name)
-
-            # Detect file operations
-            if func_name in ["open", "os.remove", "os.unlink",
-                              "shutil.rmtree", "os.rmdir"]:
-                features["file_operations"].append(func_name)
-
-        # Detect dangerous imports
+    aliases = {}
+    for node in nodes:
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name in DANGEROUS_IMPORTS:
-                    features["dangerous_imports"].append(alias.name)
+            for a in node.names:
+                if a.asname:
+                    aliases[a.asname] = a.name
+                root = a.name.split(".")[0]
+                if root in DANGEROUS_IMPORTS:
+                    features["dangerous_imports"].append(root)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for a in node.names:
+                aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+            root = node.module.split(".")[0]
+            if root in DANGEROUS_IMPORTS:
+                features["dangerous_imports"].append(root)
 
-        if isinstance(node, ast.ImportFrom):
-            if node.module in DANGEROUS_IMPORTS:
-                features["dangerous_imports"].append(node.module)
-
-    # Detect hardcoded secrets using regex on raw source
-    for pattern in SECRET_PATTERNS:
-        matches = re.findall(pattern, source, re.IGNORECASE)
-        if matches:
-            features["hardcoded_secrets"].extend(matches)
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            features["total_functions"] += 1
+        if isinstance(node, ast.Call):
+            name = _dotted_name(node.func, aliases)
+            for key, wanted in (("dangerous_functions", DANGEROUS_FUNCTIONS),
+                                ("network_calls", NETWORK_CALLS),
+                                ("file_operations", FILE_OPERATIONS)):
+                if name in wanted:
+                    features[key].append(name)
+        for name, value in _secret_pairs(node):
+            if (SECRET_NAME.search(name) and not NOT_SECRET_SUFFIX.search(name)
+                    and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str) and value.value):
+                features["hardcoded_secrets"].append(name)
 
     return features
 
 
-# ─────────────────────────────────────────
-# PIPELINE FEATURE EXTRACTOR
-# ─────────────────────────────────────────
-
 def extract_pipeline_features(parse_result):
-    """
-    Takes a parsed pipeline file result and extracts security features.
-    """
+    stages = parse_result.get("stages", [])
     features = {
         "filepath": parse_result["filepath"],
         "file_type": "pipeline",
         "dangerous_commands": [],
         "credential_leaks": [],
         "external_script_execution": [],
-        "total_stages": 0,
+        "total_stages": len(stages),
         "total_commands": 0,
     }
 
-    stages = parse_result.get("stages", [])
-    features["total_stages"] = len(stages)
-
-    for stage in stages:
-        commands = stage.get("commands", [])
+    for index, stage in enumerate(stages):
+        stage_name = stage.get("stage") or stage.get("name") or f"stage_{index + 1}"
+        commands = stage.get("commands") or []
+        if isinstance(commands, str):
+            commands = [commands]
         features["total_commands"] += len(commands)
 
-        for command in commands:
-            # Skip GitHub Actions references like [ACTION] actions/checkout@v3
-            if command.startswith("[ACTION]"):
+        for block in commands:
+            block = str(block)
+            if block.startswith("[ACTION]"):
                 continue
-
-            # Detect dangerous commands
-            for dangerous in DANGEROUS_PIPELINE_COMMANDS:
-                if dangerous in command.lower():
-                    features["dangerous_commands"].append({
-                        "stage": stage["stage"],
-                        "command": command.strip(),
-                        "trigger": dangerous
-                    })
-
-            # Detect credential leaks
-            for pattern in CREDENTIAL_LEAK_PATTERNS:
-                if re.search(pattern, command, re.IGNORECASE):
-                    features["credential_leaks"].append({
-                        "stage": stage["stage"],
-                        "command": command.strip()
-                    })
-
-            # Detect piping external scripts (e.g. curl ... | bash)
-            if re.search(r'curl.*\|\s*(bash|sh)', command):
-                features["external_script_execution"].append({
-                    "stage": stage["stage"],
-                    "command": command.strip()
-                })
+            # one entry per shell line; backslash continuations are joined
+            for line in re.sub(r"\\\r?\n", " ", block).splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                entry = {"stage": stage_name, "command": line}
+                for trigger, pattern in COMMAND_PATTERNS.items():
+                    if pattern.search(line):
+                        features["dangerous_commands"].append({**entry, "trigger": trigger})
+                if any(re.search(p, line, re.I) for p in CREDENTIAL_LEAK_PATTERNS):
+                    features["credential_leaks"].append(entry)
+                if EXTERNAL_EXEC.search(line):
+                    features["external_script_execution"].append(entry)
 
     return features
 
 
-# ─────────────────────────────────────────
-# MAIN EXTRACTOR — AUTO DETECT FILE TYPE
-# ─────────────────────────────────────────
-
 def extract_features(parse_result):
-    """
-    Automatically calls the right extractor based on file type.
-    """
     if parse_result.get("file_type") == "python":
         return extract_python_features(parse_result)
-    elif parse_result.get("file_type") == "pipeline":
+    if parse_result.get("file_type") == "pipeline":
         return extract_pipeline_features(parse_result)
-    else:
-        return {"error": "Unsupported file type"}
+    return {"error": "Unsupported file type"}

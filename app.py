@@ -1,79 +1,53 @@
-from scanner.analyzer import analyze_file
-import os
-import tempfile
-from flask import Flask, render_template, request, jsonify
-from scanner.parser import parse_file
+"""Web server. Run:  python app.py   then open http://127.0.0.1:5000"""
+from flask import Flask, jsonify, render_template, request
+
 from scanner.extractor import extract_features
-from scanner.risk_engine import calculate_risk_score
-from scanner.ml_model import predict_vulnerability
+from scanner.ml_model import MODEL_PATH, predict_vulnerability, train_model
+from scanner.parser import parse_content
+from scanner.reasons import build_reasons
 
 app = Flask(__name__)
-
-ALLOWED_EXTENSIONS = {'.py', '.yml', '.yaml'}
-
-def allowed_file(filename):
-    return os.path.splitext(filename)[1].lower() in ALLOWED_EXTENSIONS
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024   # 2 MB per upload
 
 
-@app.route('/')
+def scan_one(filename, raw_bytes):
+    """parse -> find patterns -> model verdict -> reasons"""
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+        features = extract_features(parse_content(filename, text))
+        result = predict_vulnerability(features)
+        return {
+            "filename": filename,
+            "verdict": result["prediction"],
+            "probability": result["probability"],
+            "reasons": build_reasons(features),
+        }
+    except Exception:
+        # never report an unread file as SAFE
+        app.logger.info("Not scanned: %s", filename, exc_info=True)
+        return {"filename": filename, "verdict": "NOT_SCANNED"}
+
+
+@app.route("/")
 def index():
-    return render_template('index.html')
+    return render_template("index.html")
 
 
-@app.route('/scan', methods=['POST'])
+@app.route("/scan", methods=["POST"])
 def scan():
-    if 'files' not in request.files:
+    files = [f for f in request.files.getlist("files") if f.filename]
+    if not files:
         return jsonify({"error": "No files uploaded"}), 400
+    # files are read in memory only: nothing is saved or executed
+    return jsonify({"results": [scan_one(f.filename, f.read()) for f in files]})
 
-    files = request.files.getlist('files')
-    results = []
 
-    for file in files:
-        if not file or not allowed_file(file.filename):
-            continue
+@app.errorhandler(413)
+def too_large(_error):
+    return jsonify({"error": "Upload is too large (limit 2 MB)"}), 413
 
-        ext = os.path.splitext(file.filename)[1].lower()
-        with tempfile.NamedTemporaryFile(
-            delete=False, suffix=ext, mode='wb'
-        ) as tmp:
-            file.save(tmp)
-            tmp_path = tmp.name
 
-        try:
-            parse_result = parse_file(tmp_path)
-
-            if parse_result["status"] != "success":
-                results.append({
-                    "filename": file.filename,
-                    "error":    parse_result.get("error", "Parse error")
-                })
-                continue
-
-            features   = extract_features(parse_result)
-            risk       = calculate_risk_score(features)
-            ml_result  = predict_vulnerability(features)
-            analysis   = analyze_file(parse_result)
-
-            results.append({
-                "filename":        file.filename,
-                "file_type":       features.get("file_type"),
-                "risk_score":      risk["score"],
-                "risk_level":      risk["risk_level"],
-                "reasons":         risk["reasons"],
-                "ml_prediction":   ml_result.get("prediction"),
-                "ml_probability":  ml_result.get("probability", 0),
-                "violations":      analysis.get("violations", []),
-                "violation_counts": {
-                    "high":   analysis.get("high", 0),
-                    "medium": analysis.get("medium", 0),
-                    "low":    analysis.get("low", 0),
-                },
-            })
-
-        finally:
-            os.unlink(tmp_path)
-
-    return jsonify({"results": results})
-
-if __name__ == '__main__':
-    app.run(debug=True)
+if __name__ == "__main__":
+    if not MODEL_PATH.exists():
+        train_model()          # first run only
+    app.run(debug=False)

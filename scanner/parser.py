@@ -1,107 +1,44 @@
+"""Step 1: turn the text of an uploaded file into something we can inspect."""
 import ast
-import yaml
 import os
 
-# ─────────────────────────────────────────
-# PYTHON SOURCE CODE PARSER
-# ─────────────────────────────────────────
+import yaml
 
-def parse_python_file(filepath):
-    """
-    Reads a Python file and returns its AST tree + raw source.
-    """
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            source = f.read()
-
-        tree = ast.parse(source)
-
-        return {
-            "status": "success",
-            "filepath": filepath,
-            "source": source,
-            "ast_tree": tree
-        }
-
-    except SyntaxError as e:
-        return {"status": "error", "filepath": filepath, "error": f"Syntax error: {e}"}
-    except Exception as e:
-        return {"status": "error", "filepath": filepath, "error": str(e)}
+ALLOWED_EXTENSIONS = {".py", ".yml", ".yaml"}
 
 
-# ─────────────────────────────────────────
-# YAML / CI-CD PIPELINE PARSER
-# ─────────────────────────────────────────
+def parse_content(filename, text):
+    """Returns a dict. Raises ValueError with a readable message if it cannot."""
+    extension = os.path.splitext(filename)[1].lower()
 
-def parse_pipeline_file(filepath):
-    """
-    Reads a GitHub Actions YAML or Jenkinsfile-style YAML
-    and extracts stages, steps, and commands.
-    """
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            raw = f.read()
+    if extension == ".py":
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as e:
+            raise ValueError(f"Python syntax error on line {e.lineno}: {e.msg}")
+        return {"file_type": "python", "filepath": filename,
+                "source": text, "ast_tree": tree}
 
-        data = yaml.safe_load(raw)
+    if extension in (".yml", ".yaml"):
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError:
+            raise ValueError("Invalid YAML: check indentation and quotes")
+        return {"file_type": "pipeline", "filepath": filename,
+                "stages": _read_stages(data)}
 
-        stages = []
-
-        # GitHub Actions format: jobs -> steps -> run
-        if isinstance(data, dict) and "jobs" in data:
-            for job_name, job_data in data["jobs"].items():
-                steps = job_data.get("steps", [])
-                commands = []
-                for step in steps:
-                    if "run" in step:
-                        commands.append(step["run"])
-                    if "uses" in step:
-                        commands.append(f"[ACTION] {step['uses']}")
-
-                stages.append({
-                    "stage": job_name,
-                    "commands": commands
-                })
-
-        # Simple list-based pipeline format
-        elif isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict):
-                    stages.append(item)
-
-        return {
-            "status": "success",
-            "filepath": filepath,
-            "raw": raw,
-            "stages": stages
-        }
-
-    except Exception as e:
-        return {"status": "error", "filepath": filepath, "error": str(e)}
+    raise ValueError("Unsupported file type (use .py, .yml or .yaml)")
 
 
-# ─────────────────────────────────────────
-# AUTO DETECT AND PARSE ANY FILE
-# ─────────────────────────────────────────
+def _read_stages(data):
+    """Reads GitHub Actions style files: jobs -> steps -> run."""
+    if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
+        raise ValueError("Not a supported pipeline: a 'jobs:' section is required")
 
-def parse_file(filepath):
-    """
-    Automatically detects file type and calls the right parser.
-    """
-    ext = os.path.splitext(filepath)[1].lower()
-
-    if ext == ".py":
-        result = parse_python_file(filepath)
-        result["file_type"] = "python"
-        return result
-
-    elif ext in [".yml", ".yaml"]:
-        result = parse_pipeline_file(filepath)
-        result["file_type"] = "pipeline"
-        return result
-
-    else:
-        return {
-            "status": "error",
-            "filepath": filepath,
-            "error": f"Unsupported file type: {ext}"
-        }
+    stages = []
+    for job_name, job in data["jobs"].items():
+        steps = job.get("steps") if isinstance(job, dict) else None
+        commands = [str(step["run"]) for step in steps or []
+                    if isinstance(step, dict) and "run" in step]
+        stages.append({"stage": str(job_name), "commands": commands})
+    return stages

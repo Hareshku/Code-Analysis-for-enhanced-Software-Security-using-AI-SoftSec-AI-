@@ -1,0 +1,26 @@
+# Virtual environment
+venv/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Trained model (recreate it with: python train.py)
+models/*.pkl
+
+# Secrets and local settings
+.env
+.env.*
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs, generated reports and archives
+*.log
+reports/
+*.zip
